@@ -13,12 +13,14 @@ import (
 	"github.com/octo-sts/app/pkg/kms/akv"
 	"github.com/octo-sts/app/pkg/kms/aws"
 	"github.com/octo-sts/app/pkg/kms/gcp"
+	vercelkms "github.com/octo-sts/app/pkg/kms/vercel"
 )
 
 const (
-	AWS = "aws"
-	GCP = "gcp"
-	AKV = "akv"
+	AWS    = "aws"
+	GCP    = "gcp"
+	AKV    = "akv"
+	VERCEL = "vercel"
 )
 
 // KMS is a JWT signer backed by a cloud KMS. Callers should Close it at
@@ -36,6 +38,8 @@ func NewKMS(ctx context.Context, provider, kmsKey string) (KMS, error) {
 		return aws.NewProvider(ctx, kmsKey)
 	case AKV:
 		return akv.NewProvider(ctx, kmsKey)
+	case VERCEL:
+		return vercelkms.NewProvider(ctx, kmsKey)
 	default:
 		return nil, errors.New("unsupported kms provider")
 	}

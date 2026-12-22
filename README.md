@@ -10,6 +10,13 @@ Personal Access Tokens (aka PATs)._**
 
 The original [blog post](https://www.chainguard.dev/unchained/the-end-of-github-pats-you-cant-leak-what-you-dont-have) and the page on [Chainguard Academy](https://edu.chainguard.dev/open-source/octo-sts/overview/).
 
+## Vercel KMS and GitHub App setup
+
+This fork can sign GitHub App JWTs with Vercel KMS (`KMS_PROVIDER=vercel`,
+`KMS_KEYS=<issuer id>`). Open `/setup` on the deployment to create the GitHub
+App from a manifest. The callback imports the App private key into Vercel KMS
+and stores only the App ID, issuer ID, and webhook secret.
+
 ## Getting started
 
 1. [Install the `octo-sts` App](https://github.com/apps/octo-sts/installations/new)

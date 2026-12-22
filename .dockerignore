@@ -1,0 +1,7 @@
+.git
+.github
+env
+modules
+hack
+docs
+**/*_test.go

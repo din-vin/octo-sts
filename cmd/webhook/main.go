@@ -106,11 +106,12 @@ func main() {
 	// or allow webhook secret to be defined by env var.
 	// Not everyone is using a supported cloud provider, so we need to support other methods
 	webhookSecrets := [][]byte{}
-	if len(baseCfg.KMSKeys) > 0 {
+	if len(baseCfg.KMSKeys) > 0 && !strings.EqualFold(baseCfg.KMSProvider, "vercel") {
 		// It's probably not ideal to assume the secret provider is the same as the KMS
 		// provider, but because of the support for environment variables before adding a
 		// second cloud provider supported, that complicates adding a new environment variable
-		// for config.
+		// for config. Vercel KMS has no secret-manager companion, so the webhook
+		// secret stays in GITHUB_WEBHOOK_SECRET.
 		func() {
 			secretsProvider, err := secrets.NewSecretProvider(ctx, baseCfg.KMSProvider)
 			if err != nil {

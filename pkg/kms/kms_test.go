@@ -65,6 +65,20 @@ func TestNewKMSWithValidProviders(t *testing.T) {
 			offlineConstruct: true,
 		},
 		{
+			name:             "Vercel provider",
+			provider:         "vercel",
+			key:              "iss_test",
+			wantErr:          false,
+			offlineConstruct: true,
+		},
+		{
+			name:             "Vercel provider uppercase",
+			provider:         "VERCEL",
+			key:              "iss_test",
+			wantErr:          false,
+			offlineConstruct: true,
+		},
+		{
 			name:     "Invalid provider",
 			provider: "invalid",
 			wantErr:  true,

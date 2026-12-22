@@ -1,0 +1,31 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "setup": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "Dockerfile.setup.vercel"
+    },
+    "app": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "Dockerfile.app.vercel"
+    },
+    "webhook": {
+      "root": ".",
+      "runtime": "container",
+      "entrypoint": "Dockerfile.webhook.vercel",
+      "rewrites": [
+        { "source": "/webhook", "destination": "/" },
+        { "source": "/webhook/(.*)", "destination": "/$1" }
+      ]
+    }
+  },
+  "rewrites": [
+    { "source": "/setup", "destination": { "service": "setup" } },
+    { "source": "/setup/(.*)", "destination": { "service": "setup" } },
+    { "source": "/webhook", "destination": { "service": "webhook" } },
+    { "source": "/webhook/(.*)", "destination": { "service": "webhook" } },
+    { "source": "/(.*)", "destination": { "service": "app" } }
+  ]
+}
