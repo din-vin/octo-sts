@@ -13,9 +13,9 @@ The original [blog post](https://www.chainguard.dev/unchained/the-end-of-github-
 ## Vercel KMS and GitHub App setup
 
 This fork can sign GitHub App JWTs with Vercel KMS (`KMS_PROVIDER=vercel`,
-`KMS_KEYS=<issuer id>`). Open `/setup` on the deployment to create the GitHub
-App from a manifest. The callback imports the App private key into Vercel KMS
-and stores only the App ID, issuer ID, and webhook secret.
+`KMS_KEYS=<issuer id>`). GitHub App creation lives in app-store, which imports
+the callback key into Vercel KMS and writes the App ID and issuer ID here.
+This service keeps signing and the token endpoint.
 
 ## Getting started
 
