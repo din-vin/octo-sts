@@ -57,7 +57,7 @@ Registration is off unless `OCTOSTS_REGISTRARS` is set:
 | `OCTOSTS_REGISTRAR_ISSUER` | `https://oidc.vercel.com/<team slug>` |
 | `OCTOSTS_APP_OWNERS` | GitHub accounts whose apps are accepted |
 | `OCTOSTS_VERCEL_TEAM_ID`, `OCTOSTS_VERCEL_PROJECT_ID` | This project |
-| `OCTOSTS_VERCEL_CONNECTOR`, `OCTOSTS_VERCEL_TOKEN` or `OCTOSTS_VERCEL_OIDC_POLICY` | How this service signs in to Vercel. Set one |
+| `OCTOSTS_VERCEL_TOKEN`, `OCTOSTS_VERCEL_CONNECTOR` or `OCTOSTS_VERCEL_OIDC_POLICY` | How this service signs in to Vercel. If several are set, the first in this order is used |
 
 With several apps, set `OCTOSTS_REQUIRE_APP_PIN=true` and name the app in each
 trust policy (`app: "<app id>"`). Otherwise any installed app may be used.

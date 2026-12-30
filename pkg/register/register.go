@@ -44,7 +44,7 @@ type Config struct {
 	TeamID       string `envconfig:"OCTOSTS_VERCEL_TEAM_ID"`
 	ProjectID    string `envconfig:"OCTOSTS_VERCEL_PROJECT_ID"`
 	DeploymentID string `envconfig:"VERCEL_DEPLOYMENT_ID"`
-	// Exactly one of these signs in to Vercel. VercelToken may import KMS keys
+	// One of these signs in to Vercel, in this order. VercelToken may import KMS keys
 	// and change this project. Connector names a Vercel Connect connector that
 	// holds such a token, under the label ConnectorScope if it has one. PolicyID
 	// is an OIDC policy for the deployment's own identity.
@@ -67,14 +67,8 @@ func Load() (*Config, error) {
 	if c.Issuer == "" || len(c.AppOwners) == 0 || c.TeamID == "" || c.ProjectID == "" {
 		return nil, errors.New("OCTOSTS_REGISTRARS needs OCTOSTS_REGISTRAR_ISSUER, OCTOSTS_APP_OWNERS, OCTOSTS_VERCEL_TEAM_ID and OCTOSTS_VERCEL_PROJECT_ID")
 	}
-	set := 0
-	for _, v := range []string{c.VercelToken, c.Connector, c.PolicyID} {
-		if v != "" {
-			set++
-		}
-	}
-	if set != 1 {
-		return nil, errors.New("OCTOSTS_REGISTRARS needs exactly one of OCTOSTS_VERCEL_TOKEN, OCTOSTS_VERCEL_CONNECTOR and OCTOSTS_VERCEL_OIDC_POLICY")
+	if c.VercelToken == "" && c.Connector == "" && c.PolicyID == "" {
+		return nil, errors.New("OCTOSTS_REGISTRARS needs OCTOSTS_VERCEL_TOKEN, OCTOSTS_VERCEL_CONNECTOR or OCTOSTS_VERCEL_OIDC_POLICY")
 	}
 	return &c, nil
 }
@@ -220,7 +214,7 @@ func (h *Handler) prepare(ctx context.Context) (string, error) {
 	return token, nil
 }
 
-func (h *Handler) useKMS() bool { return h.Config.PolicyID == "" }
+func (h *Handler) useKMS() bool { return h.Config.VercelToken != "" || h.Config.Connector != "" }
 
 func (h *Handler) register(ctx context.Context, code string) (*app, error) {
 	token, err := h.prepare(ctx)
