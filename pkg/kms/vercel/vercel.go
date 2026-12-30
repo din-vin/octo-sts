@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -125,7 +126,32 @@ func apiBase() string {
 	return defaultAPIBase
 }
 
+// oidcTokenHeader carries the deployment's identity on every request that
+// Vercel routes to a function. Builds and daemons get it from the environment
+// or a file instead.
+const oidcTokenHeader = "X-Vercel-Oidc-Token"
+
+// requestToken is the most recent identity token Vercel sent. ghinstallation
+// signs without a request context, so the token cannot be passed down to Sign.
+// Every request in a deployment carries the same identity, and Vercel rotates
+// the token, so the latest one is always the right one to use.
+var requestToken atomic.Pointer[string]
+
+// ObserveRequest records the deployment identity token from an incoming
+// request, for signing. Call it before the request is handled.
+func ObserveRequest(r *http.Request) {
+	if token := strings.TrimSpace(r.Header.Get(oidcTokenHeader)); token != "" {
+		requestToken.Store(&token)
+	}
+}
+
+// IdentityToken returns the deployment's own Vercel OIDC token.
+func IdentityToken() (string, error) { return oidcToken() }
+
 func oidcToken() (string, error) {
+	if token := requestToken.Load(); token != nil {
+		return *token, nil
+	}
 	if path := os.Getenv("VERCEL_OIDC_TOKEN_FILE"); path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil {
@@ -140,5 +166,5 @@ func oidcToken() (string, error) {
 	if token := strings.TrimSpace(os.Getenv("VERCEL_OIDC_TOKEN")); token != "" {
 		return token, nil
 	}
-	return "", errors.New("VERCEL_OIDC_TOKEN is not available")
+	return "", errors.New("no Vercel OIDC token in the request or environment")
 }

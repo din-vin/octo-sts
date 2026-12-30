@@ -22,6 +22,7 @@ import (
 
 	pboidc "chainguard.dev/sdk/proto/platform/oidc/v1"
 	"github.com/octo-sts/app/pkg/envconfig"
+	vercelkms "github.com/octo-sts/app/pkg/kms/vercel"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -161,6 +162,51 @@ func TestExchangeServerMetrics(t *testing.T) {
 				t.Errorf("latency observation delta = %d, want %g", delta, 4*want)
 			}
 		})
+	}
+}
+
+type identityTokenService struct {
+	pboidc.UnimplementedSecurityTokenServiceServer
+}
+
+func (identityTokenService) Exchange(context.Context, *pboidc.ExchangeRequest) (*pboidc.RawToken, error) {
+	token, err := vercelkms.IdentityToken()
+	return &pboidc.RawToken{Token: token}, err
+}
+
+// The signer runs behind the gateway, where Vercel's request header is gone.
+func TestExchangeSeesVercelIdentity(t *testing.T) {
+	t.Setenv("VERCEL_OIDC_TOKEN", "")
+	t.Setenv("VERCEL_OIDC_TOKEN_FILE", "")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDuplex(0, false, observeVercelToken())
+	d.Loopback = listener.Addr().String()
+	pboidc.RegisterSecurityTokenServiceServer(d.Server, identityTokenService{})
+	if err := d.RegisterHandler(t.Context(), pboidc.RegisterSecurityTokenServiceHandlerFromEndpoint); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = d.Serve(t.Context(), listener) }()
+	t.Cleanup(func() { _ = d.Shutdown(context.Background()) })
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listener.Addr().String()+"/sts/exchange?identity=x", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Vercel-Oidc-Token", "from-vercel")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body struct{ Token string }
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Token != "from-vercel" {
+		t.Errorf("the signer saw %q (status %d), want the request's Vercel identity", body.Token, resp.StatusCode)
 	}
 }
 

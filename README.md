@@ -13,9 +13,40 @@ The original [blog post](https://www.chainguard.dev/unchained/the-end-of-github-
 ## Vercel KMS and GitHub App setup
 
 This fork can sign GitHub App JWTs with Vercel KMS (`KMS_PROVIDER=vercel`,
-`KMS_KEYS=<issuer id>`). GitHub App creation lives in app-store, which imports
-the callback key into Vercel KMS and writes the App ID and issuer ID here.
-This service keeps signing and the token endpoint.
+`KMS_KEYS=<issuer id>`). It signs with the identity Vercel sends on each
+request, so the project needs OIDC turned on.
+
+### Registering an app from another Vercel project
+
+A Vercel project can create a GitHub App from a
+[manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+and register it here. It sends the one-time code from GitHub's callback, and
+this service fetches the private key and stores it in Vercel KMS. The project
+never sees the key.
+
+```
+POST /apps
+Authorization: Bearer <the project's Vercel OIDC token, audience https://<STS_DOMAIN>>
+{"code": "<code from the manifest callback>"}
+```
+
+The answer is `{"id": …, "slug": …}`. The service then redeploys itself, and the
+app works once that finishes. An app is added to those already in `KMS_KEYS`.
+If the service used a key variable (`APP_SECRET_CERTIFICATE_ENV_VAR`), the new
+app replaces it. Register one app at a time, and wait for the redeploy.
+
+Registration is off unless `OCTOSTS_REGISTRARS` is set:
+
+| Variable | Value |
+| --- | --- |
+| `OCTOSTS_REGISTRARS` | Exact subjects allowed to register, such as `owner:my-team:project:my-app:environment:production` |
+| `OCTOSTS_REGISTRAR_ISSUER` | `https://oidc.vercel.com/<team slug>` |
+| `OCTOSTS_APP_OWNERS` | GitHub accounts whose apps are accepted |
+| `OCTOSTS_VERCEL_TEAM_ID`, `OCTOSTS_VERCEL_PROJECT_ID` | This project |
+| `OCTOSTS_VERCEL_OIDC_POLICY` or `OCTOSTS_VERCEL_TOKEN` | How this service signs in to Vercel: an [OIDC policy](https://vercel.com/docs/oidc/policies) for its own identity, or an access token |
+
+With several apps, set `OCTOSTS_REQUIRE_APP_PIN=true` and name the app in each
+trust policy (`app: "<app id>"`). Otherwise any installed app may be used.
 
 ## Getting started
 
