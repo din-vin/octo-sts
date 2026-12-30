@@ -74,7 +74,7 @@ func newFixture(t *testing.T) *fixture {
 	f.h = &Handler{
 		Config: &Config{
 			Registrars: []string{registrar}, Issuer: issuer, AppOwners: []string{"din-vin"},
-			TeamID: "team_1", ProjectID: "prj_1", DeploymentID: "dpl_1", PolicyID: "pol_1",
+			TeamID: "team_1", ProjectID: "prj_1", DeploymentID: "dpl_1", VercelToken: "static",
 		},
 		Audience: audience, AppIDs: []int64{1}, Client: srv.Client(), GitHubAPI: srv.URL, VercelAPI: srv.URL,
 		Identity: func() (string, error) { return "own-identity", nil },
@@ -127,23 +127,21 @@ func TestRegisterReplacesKeyVariableThenAppends(t *testing.T) {
 	require.Equal(t, map[string]any{"id": float64(42), "slug": "my-app"}, out)
 	require.Equal(t, map[string]string{"GITHUB_APP_IDS": "42", "KMS_PROVIDER": "vercel", "KMS_KEYS": "iss_new"}, f.saved())
 
-	// Vercel is asked for access before the one-time code is spent.
-	require.Equal(t, "/login/oauth/token", f.calls[0].path)
-	require.Equal(t, "/app-manifests/the-code/conversions", f.calls[1].path)
-	require.Empty(t, f.calls[1].auth)
+	require.Equal(t, "/app-manifests/the-code/conversions", f.calls[0].path)
+	require.Empty(t, f.calls[0].auth)
 	var sent struct{ ImportKey, Algorithm string }
-	require.NoError(t, json.Unmarshal([]byte(f.calls[2].body), &sent))
+	require.NoError(t, json.Unmarshal([]byte(f.calls[1].body), &sent))
 	require.Equal(t, secretPEM, sent.ImportKey)
 	require.Equal(t, "RS256", sent.Algorithm)
 	for i, c := range f.calls {
-		if i != 2 {
+		if i != 1 {
 			require.NotContains(t, c.body, "fake-key", c.path)
 		}
-		if i > 1 {
-			require.Equal(t, "Bearer short-lived", c.auth)
+		if i > 0 {
+			require.Equal(t, "Bearer static", c.auth)
 		}
 	}
-	require.Equal(t, call{http.MethodDelete, "/v10/projects/prj_1/env/e2", "", "Bearer short-lived"}, f.calls[len(f.calls)-2])
+	require.Equal(t, call{http.MethodDelete, "/v10/projects/prj_1/env/e2", "", "Bearer static"}, f.calls[len(f.calls)-2])
 	last := f.calls[len(f.calls)-1]
 	require.Equal(t, "/v13/deployments", last.path)
 	require.Contains(t, last.body, `"deploymentId":"dpl_1"`)
@@ -155,6 +153,32 @@ func TestRegisterReplacesKeyVariableThenAppends(t *testing.T) {
 	require.Equal(t, map[string]string{"GITHUB_APP_IDS": "7,42", "KMS_PROVIDER": "vercel", "KMS_KEYS": "iss_7,iss_new"}, f.saved())
 	status, _, _ = f.post(f.token(nil))
 	require.Equal(t, http.StatusConflict, status)
+}
+
+func TestRegisterWithPolicySavesKeyVariable(t *testing.T) {
+	f := newFixture(t)
+	f.h.Config.VercelToken, f.h.Config.PolicyID = "", "pol_1"
+	status, _, _ := f.post(f.token(nil))
+	require.Equal(t, http.StatusCreated, status)
+	require.Equal(t, map[string]string{"GITHUB_APP_IDS": "42", keyVariable: secretPEM}, f.saved())
+
+	// Vercel is asked for access before the one-time code is spent.
+	paths := make([]string, 0, len(f.calls))
+	for _, c := range f.calls {
+		paths = append(paths, c.method+" "+c.path)
+	}
+	require.Equal(t, []string{
+		"POST /login/oauth/token", "POST /app-manifests/the-code/conversions",
+		"POST /v10/projects/prj_1/env", "POST /v10/projects/prj_1/env", "POST /v13/deployments",
+	}, paths)
+	require.Equal(t, "Bearer short-lived", f.calls[4].auth)
+
+	f = newFixture(t)
+	f.h.Config.VercelToken, f.h.Config.PolicyID = "", "pol_1"
+	f.h.KMSKeys = []string{"iss_1"}
+	status, _, _ = f.post(f.token(nil))
+	require.Equal(t, http.StatusConflict, status)
+	require.Len(t, f.calls, 1)
 }
 
 func TestRegisterRefusesOtherCallers(t *testing.T) {
@@ -182,6 +206,7 @@ func TestRegisterRefusesOtherCallers(t *testing.T) {
 func TestRegisterFailures(t *testing.T) {
 	t.Run("no Vercel access keeps the code unspent", func(t *testing.T) {
 		f := newFixture(t)
+		f.h.Config.VercelToken, f.h.Config.PolicyID = "", "pol_1"
 		f.fail = "/login/"
 		status, _, _ := f.post(f.token(nil))
 		require.Equal(t, http.StatusBadGateway, status)
@@ -193,7 +218,7 @@ func TestRegisterFailures(t *testing.T) {
 		status, out, _ := f.post(f.token(nil))
 		require.Equal(t, http.StatusForbidden, status)
 		require.Equal(t, "my-app", out["slug"])
-		require.Len(t, f.calls, 2)
+		require.Len(t, f.calls, 1)
 	})
 	t.Run("failed import changes nothing", func(t *testing.T) {
 		f := newFixture(t)

@@ -3,8 +3,12 @@
 
 // Package register lets approved Vercel projects add a GitHub App to this
 // deployment. The caller sends the one-time code from GitHub's app manifest
-// flow, not the private key: the key goes from GitHub to Vercel KMS through
-// this process only.
+// flow, not the private key: the key goes from GitHub to Vercel through this
+// process only.
+//
+// With an access token, keys go to Vercel KMS. A Vercel OIDC policy can't
+// grant KMS, so with a policy the key is saved as a sensitive variable, which
+// holds one app.
 package register
 
 import (
@@ -39,9 +43,9 @@ type Config struct {
 	TeamID       string `envconfig:"OCTOSTS_VERCEL_TEAM_ID"`
 	ProjectID    string `envconfig:"OCTOSTS_VERCEL_PROJECT_ID"`
 	DeploymentID string `envconfig:"VERCEL_DEPLOYMENT_ID"`
-	// VercelToken may import KMS keys and change this project. Leave it unset
-	// to trade the deployment's own identity for a short-lived token through
-	// the OIDC policy PolicyID.
+	// VercelToken may import KMS keys and change this project. Without it, the
+	// deployment trades its own identity for a short-lived token through the
+	// OIDC policy PolicyID.
 	VercelToken string `envconfig:"OCTOSTS_VERCEL_TOKEN"`
 	PolicyID    string `envconfig:"OCTOSTS_VERCEL_OIDC_POLICY"`
 }
@@ -168,6 +172,10 @@ func (h *Handler) register(ctx context.Context, code string) (*app, error) {
 	if err != nil {
 		return nil, &failure{http.StatusBadGateway, "octo-sts could not sign in to Vercel, so the app was not registered", err}
 	}
+	useKMS := h.Config.VercelToken != ""
+	if !useKMS && len(h.KMSKeys) > 0 {
+		return nil, &failure{http.StatusConflict, "octo-sts already uses Vercel KMS, which needs a Vercel access token to register apps", nil}
+	}
 
 	var a app
 	header := http.Header{"Accept": {"application/vnd.github+json"}, "User-Agent": {"octo-sts"}}
@@ -182,6 +190,17 @@ func (h *Handler) register(ctx context.Context, code string) (*app, error) {
 	}
 	if slices.Contains(h.AppIDs, a.ID) && len(h.KMSKeys) > 0 {
 		return &a, &failure{http.StatusConflict, "this app is already registered", nil}
+	}
+
+	if !useKMS {
+		if err := h.configure(ctx, token, []variable{
+			{"GITHUB_APP_IDS", strconv.FormatInt(a.ID, 10), "sensitive"},
+			{keyVariable, a.PEM, "sensitive"},
+		}); err != nil {
+			return &a, &failure{http.StatusBadGateway, "octo-sts could not be configured to use the app", err}
+		}
+		h.AppIDs = []int64{a.ID}
+		return &a, nil
 	}
 
 	var issuer struct {
@@ -216,7 +235,11 @@ func (h *Handler) register(ctx context.Context, code string) (*app, error) {
 	}
 	ids = append(ids, strconv.FormatInt(a.ID, 10))
 	keys = append(keys, issuer.ID)
-	if err := h.configure(ctx, token, ids, keys); err != nil {
+	if err := h.configure(ctx, token, []variable{
+		{"GITHUB_APP_IDS", strings.Join(ids, ","), "sensitive"},
+		{"KMS_PROVIDER", "vercel", "encrypted"},
+		{"KMS_KEYS", strings.Join(keys, ","), "encrypted"},
+	}); err != nil {
 		return &a, &failure{http.StatusBadGateway, "the key is stored, but octo-sts could not be configured to use it", err}
 	}
 	h.AppIDs, h.KMSKeys = nil, keys
@@ -227,20 +250,36 @@ func (h *Handler) register(ctx context.Context, code string) (*app, error) {
 	return &a, nil
 }
 
-// configure saves the app list and starts a deployment that reads it.
-func (h *Handler) configure(ctx context.Context, token string, ids, keys []string) error {
+// keyVariable holds the private key itself, not the name of a variable.
+const keyVariable = "APP_SECRET_CERTIFICATE_ENV_VAR"
+
+type variable struct{ key, value, kind string }
+
+// configure saves the variables and starts a deployment that reads them.
+func (h *Handler) configure(ctx context.Context, token string, vars []variable) error {
 	env := "/v10/projects/" + url.PathEscape(h.Config.ProjectID) + "/env"
-	for _, v := range [][3]string{
-		{"GITHUB_APP_IDS", strings.Join(ids, ","), "sensitive"},
-		{"KMS_PROVIDER", "vercel", "encrypted"},
-		{"KMS_KEYS", strings.Join(keys, ","), "encrypted"},
-	} {
+	keepKey := false
+	for _, v := range vars {
+		keepKey = keepKey || v.key == keyVariable
 		if err := h.vercel(ctx, token, http.MethodPost, env+"?upsert=true", map[string]any{
-			"key": v[0], "value": v[1], "type": v[2], "target": []string{"production", "preview"},
+			"key": v.key, "value": v.value, "type": v.kind, "target": []string{"production", "preview"},
 		}, nil); err != nil {
-			return fmt.Errorf("saving %s: %w", v[0], err)
+			return fmt.Errorf("saving %s: %w", v.key, err)
 		}
 	}
+	if !keepKey {
+		if err := h.removeKeyVariable(ctx, token, env); err != nil {
+			return err
+		}
+	}
+	return h.vercel(ctx, token, http.MethodPost, "/v13/deployments?forceNew=1", map[string]any{
+		"name": "octo-sts", "deploymentId": h.Config.DeploymentID, "target": "production",
+	}, nil)
+}
+
+// removeKeyVariable is needed with KMS, because octo-sts refuses to start with
+// two key sources.
+func (h *Handler) removeKeyVariable(ctx context.Context, token, env string) error {
 	var list struct {
 		Envs []struct {
 			ID  string `json:"id"`
@@ -251,15 +290,13 @@ func (h *Handler) configure(ctx context.Context, token string, ids, keys []strin
 		return err
 	}
 	for _, e := range list.Envs {
-		if e.Key == "APP_SECRET_CERTIFICATE_ENV_VAR" {
+		if e.Key == keyVariable {
 			if err := h.vercel(ctx, token, http.MethodDelete, env+"/"+url.PathEscape(e.ID), nil, nil); err != nil {
 				return fmt.Errorf("removing the old key variable: %w", err)
 			}
 		}
 	}
-	return h.vercel(ctx, token, http.MethodPost, "/v13/deployments?forceNew=1", map[string]any{
-		"name": "octo-sts", "deploymentId": h.Config.DeploymentID, "target": "production",
-	}, nil)
+	return nil
 }
 
 // vercelCLIClientID is Vercel's public client ID for OIDC policies.

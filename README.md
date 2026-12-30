@@ -21,8 +21,8 @@ request, so the project needs OIDC turned on.
 A Vercel project can create a GitHub App from a
 [manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
 and register it here. It sends the one-time code from GitHub's callback, and
-this service fetches the private key and stores it in Vercel KMS. The project
-never sees the key.
+this service fetches the private key and stores it in Vercel. The project never
+sees the key.
 
 ```
 POST /apps
@@ -31,9 +31,16 @@ Authorization: Bearer <the project's Vercel OIDC token, audience https://<STS_DO
 ```
 
 The answer is `{"id": …, "slug": …}`. The service then redeploys itself, and the
-app works once that finishes. An app is added to those already in `KMS_KEYS`.
-If the service used a key variable (`APP_SECRET_CERTIFICATE_ENV_VAR`), the new
-app replaces it. Register one app at a time, and wait for the redeploy.
+app works once that finishes. Where the key goes depends on how this service
+signs in to Vercel:
+
+- **OIDC policy** (`OCTOSTS_VERCEL_OIDC_POLICY`): no stored token. Policies can't
+  grant KMS, so the key becomes the sensitive variable
+  `APP_SECRET_CERTIFICATE_ENV_VAR`. It holds one app, and a new one replaces it.
+  The policy needs `vercel env` for production and `vercel redeploy`.
+- **Access token** (`OCTOSTS_VERCEL_TOKEN`): the key goes to Vercel KMS, next to
+  the apps already in `KMS_KEYS`, and replaces a key variable. Register one app
+  at a time, and wait for the redeploy.
 
 Registration is off unless `OCTOSTS_REGISTRARS` is set:
 
