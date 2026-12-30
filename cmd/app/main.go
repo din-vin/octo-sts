@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
+	"time"
 
 	"chainguard.dev/go-grpc-kit/pkg/duplex"
 	pboidc "chainguard.dev/sdk/proto/platform/oidc/v1"
@@ -21,19 +23,23 @@ import (
 	mce "github.com/chainguard-dev/terraform-infra-common/pkg/httpmetrics/cloudevents"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	grpcprom "github.com/grpc-ecosystem/go-grpc-middleware/providers/prometheus"
+	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/octo-sts/app/pkg/appconfig"
 	envConfig "github.com/octo-sts/app/pkg/envconfig"
 	"github.com/octo-sts/app/pkg/ghinstall"
 	"github.com/octo-sts/app/pkg/ghtransport"
 	"github.com/octo-sts/app/pkg/kms"
+	vercelkms "github.com/octo-sts/app/pkg/kms/vercel"
 	"github.com/octo-sts/app/pkg/octosts"
 	"github.com/octo-sts/app/pkg/provider"
+	"github.com/octo-sts/app/pkg/register"
 	"github.com/octo-sts/app/pkg/stickystore"
 )
 
@@ -105,7 +111,11 @@ func main() {
 		defer closer.Close()
 	}
 
-	d := newDuplex(baseCfg.Port, baseCfg.Metrics)
+	var gatewayOpts []runtime.ServeMuxOption
+	if strings.EqualFold(baseCfg.KMSProvider, kms.VERCEL) {
+		gatewayOpts = append(gatewayOpts, observeVercelToken())
+	}
+	d := newDuplex(baseCfg.Port, baseCfg.Metrics, gatewayOpts...)
 
 	var ceclient cloudevents.Client
 	if baseCfg.Metrics && appCfg.EventingIngress != "" {
@@ -133,6 +143,31 @@ func main() {
 		log.Panicf("failed to register root GET handler: %v", err)
 	}
 
+	registration, err := register.Load()
+	if err != nil {
+		log.Panicf("failed to configure app registration: %v", err)
+	}
+	if registration != nil {
+		h := &register.Handler{
+			Config:    registration,
+			Audience:  "https://" + appCfg.Domain,
+			AppIDs:    baseCfg.AppIDs,
+			KMSKeys:   baseCfg.KMSKeys,
+			Identity:  vercelkms.IdentityToken,
+			Client:    &http.Client{Timeout: 30 * time.Second},
+			GitHubAPI: "https://api.github.com",
+			VercelAPI: "https://api.vercel.com",
+		}
+		for _, path := range []string{"/apps", "/apps/check"} {
+			if err := d.MUX.HandlePath(http.MethodPost, path, func(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+				vercelkms.ObserveRequest(r)
+				h.ServeHTTP(w, r)
+			}); err != nil {
+				log.Panicf("failed to register app registration handler: %v", err)
+			}
+		}
+	}
+
 	// Register health check service
 	healthServer := health.NewServer()
 	healthpb.RegisterHealthServer(d.Server, healthServer)
@@ -152,10 +187,23 @@ var serverMetrics = sync.OnceValue(func() *grpcprom.ServerMetrics {
 	return m
 })
 
-func newDuplex(port int, enableMetrics bool) *duplex.Duplex {
+// observeVercelToken hands each REST request to the Vercel KMS signer before
+// the exchange runs, because Vercel sends the identity it signs with as a
+// request header. It adds no gRPC metadata.
+func observeVercelToken() runtime.ServeMuxOption {
+	return runtime.WithMetadata(func(_ context.Context, r *http.Request) metadata.MD {
+		vercelkms.ObserveRequest(r)
+		return nil
+	})
+}
+
+func newDuplex(port int, enableMetrics bool, gatewayOpts ...runtime.ServeMuxOption) *duplex.Duplex {
 	opts := []interface{}{grpc.WithTransportCredentials(insecure.NewCredentials())}
 	if enableMetrics {
 		opts = append(opts, grpc.ChainUnaryInterceptor(serverMetrics().UnaryServerInterceptor()))
+	}
+	for _, opt := range gatewayOpts {
+		opts = append(opts, opt)
 	}
 	return duplex.New(port, opts...)
 }

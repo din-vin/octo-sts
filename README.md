@@ -13,9 +13,54 @@ The original [blog post](https://www.chainguard.dev/unchained/the-end-of-github-
 ## Vercel KMS and GitHub App setup
 
 This fork can sign GitHub App JWTs with Vercel KMS (`KMS_PROVIDER=vercel`,
-`KMS_KEYS=<issuer id>`). GitHub App creation lives in app-store, which imports
-the callback key into Vercel KMS and writes the App ID and issuer ID here.
-This service keeps signing and the token endpoint.
+`KMS_KEYS=<issuer id>`). It signs with the identity Vercel sends on each
+request, so the project needs OIDC turned on.
+
+### Registering an app from another Vercel project
+
+A Vercel project can create a GitHub App from a
+[manifest](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+and register it here. It sends the one-time code from GitHub's callback, and
+this service fetches the private key and stores it in Vercel. The project never
+sees the key.
+
+```
+POST /apps
+Authorization: Bearer <the project's Vercel OIDC token, audience https://<STS_DOMAIN>>
+{"code": "<code from the manifest callback>"}
+```
+
+`POST /apps/check`, with the same token and no body, answers `{"ready": true}` when
+registering would work. Call it before sending anyone to GitHub, because an app
+whose registration fails has to be deleted.
+
+`POST /apps` answers `{"id": …, "slug": …}`. The service then redeploys itself, and the
+app works once that finishes. Where the key goes depends on how this service
+signs in to Vercel:
+
+- **OIDC policy** (`OCTOSTS_VERCEL_OIDC_POLICY`): no stored token. Policies can't
+  grant KMS, so the key becomes the sensitive variable
+  `APP_SECRET_CERTIFICATE_ENV_VAR`. It holds one app, and a new one replaces it.
+  The policy needs `vercel env` for production and `vercel redeploy`.
+- **Access token**, in `OCTOSTS_VERCEL_TOKEN` or in an API key
+  [connector](https://vercel.com/docs/connect/concepts/api-key) attached to this
+  project (`OCTOSTS_VERCEL_CONNECTOR`, as `<uid>`, or `<uid>#<label>` if the
+  key has a scope label): the key goes to Vercel KMS, next to
+  the apps already in `KMS_KEYS`, and replaces a key variable. Register one app
+  at a time, and wait for the redeploy.
+
+Registration is off unless `OCTOSTS_REGISTRARS` is set:
+
+| Variable | Value |
+| --- | --- |
+| `OCTOSTS_REGISTRARS` | Exact subjects allowed to register, such as `owner:my-team:project:my-app:environment:production` |
+| `OCTOSTS_REGISTRAR_ISSUER` | `https://oidc.vercel.com/<team slug>` |
+| `OCTOSTS_APP_OWNERS` | GitHub accounts whose apps are accepted |
+| `OCTOSTS_VERCEL_TEAM_ID`, `OCTOSTS_VERCEL_PROJECT_ID` | This project |
+| `OCTOSTS_VERCEL_CONNECTOR`, `OCTOSTS_VERCEL_TOKEN` or `OCTOSTS_VERCEL_OIDC_POLICY` | How this service signs in to Vercel. If several are set, the first in this order is used |
+
+With several apps, set `OCTOSTS_REQUIRE_APP_PIN=true` and name the app in each
+trust policy (`app: "<app id>"`). Otherwise any installed app may be used.
 
 ## Getting started
 

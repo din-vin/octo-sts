@@ -63,3 +63,29 @@ func TestSignBuildsGitHubAppJWT(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, parsed.Valid)
 }
+
+func TestOIDCTokenPrefersLatestRequest(t *testing.T) {
+	requestToken.Store(nil)
+	t.Cleanup(func() { requestToken.Store(nil) })
+
+	t.Setenv("VERCEL_OIDC_TOKEN_FILE", "")
+	t.Setenv("VERCEL_OIDC_TOKEN", "")
+	_, err := oidcToken()
+	require.Error(t, err)
+
+	t.Setenv("VERCEL_OIDC_TOKEN", "from-env")
+	observe := func(token string) string {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		if token != "" {
+			r.Header.Set("x-vercel-oidc-token", token)
+		}
+		ObserveRequest(r)
+		got, err := oidcToken()
+		require.NoError(t, err)
+		return got
+	}
+	require.Equal(t, "from-env", observe(""))
+	require.Equal(t, "first", observe("first"))
+	require.Equal(t, "rotated", observe("rotated"))
+	require.Equal(t, "rotated", observe(""))
+}

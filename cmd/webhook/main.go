@@ -21,6 +21,7 @@ import (
 	envConfig "github.com/octo-sts/app/pkg/envconfig"
 	"github.com/octo-sts/app/pkg/ghtransport"
 	"github.com/octo-sts/app/pkg/kms"
+	vercelkms "github.com/octo-sts/app/pkg/kms/vercel"
 	"github.com/octo-sts/app/pkg/secrets"
 	"github.com/octo-sts/app/pkg/webhook"
 )
@@ -151,6 +152,13 @@ func main() {
 	mux.HandleFunc("/healthcheck", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	var handler http.Handler = mux
+	if strings.EqualFold(baseCfg.KMSProvider, kms.VERCEL) {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			vercelkms.ObserveRequest(r)
+			mux.ServeHTTP(w, r)
+		})
+	}
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", baseCfg.Port),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -158,7 +166,7 @@ func main() {
 		// body cannot hold a connection open (GHSA-4whf-jcmv-cr4v). Responses
 		// are not bounded: handling an event can take several GitHub calls.
 		ReadTimeout: 30 * time.Second,
-		Handler:     mux,
+		Handler:     handler,
 	}
 
 	serveErr := make(chan error, 1)
