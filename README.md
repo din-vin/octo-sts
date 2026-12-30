@@ -44,8 +44,8 @@ signs in to Vercel:
   The policy needs `vercel env` for production and `vercel redeploy`.
 - **Access token**, in `OCTOSTS_VERCEL_TOKEN` or in an API key
   [connector](https://vercel.com/docs/connect/concepts/api-key) attached to this
-  project (`OCTOSTS_VERCEL_CONNECTOR`, and `OCTOSTS_VERCEL_CONNECTOR_SCOPE` if
-  the key has a scope label): the key goes to Vercel KMS, next to
+  project (`OCTOSTS_VERCEL_CONNECTOR`, as `<uid>`, or `<uid>#<label>` if the
+  key has a scope label): the key goes to Vercel KMS, next to
   the apps already in `KMS_KEYS`, and replaces a key variable. Register one app
   at a time, and wait for the redeploy.
 
@@ -57,7 +57,7 @@ Registration is off unless `OCTOSTS_REGISTRARS` is set:
 | `OCTOSTS_REGISTRAR_ISSUER` | `https://oidc.vercel.com/<team slug>` |
 | `OCTOSTS_APP_OWNERS` | GitHub accounts whose apps are accepted |
 | `OCTOSTS_VERCEL_TEAM_ID`, `OCTOSTS_VERCEL_PROJECT_ID` | This project |
-| `OCTOSTS_VERCEL_TOKEN`, `OCTOSTS_VERCEL_CONNECTOR` or `OCTOSTS_VERCEL_OIDC_POLICY` | How this service signs in to Vercel. If several are set, the first in this order is used |
+| `OCTOSTS_VERCEL_CONNECTOR`, `OCTOSTS_VERCEL_TOKEN` or `OCTOSTS_VERCEL_OIDC_POLICY` | How this service signs in to Vercel. If several are set, the first in this order is used |
 
 With several apps, set `OCTOSTS_REQUIRE_APP_PIN=true` and name the app in each
 trust policy (`app: "<app id>"`). Otherwise any installed app may be used.

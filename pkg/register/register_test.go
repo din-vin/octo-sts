@@ -195,15 +195,6 @@ func TestRegisterWithPolicySavesKeyVariable(t *testing.T) {
 	require.Len(t, f.calls, 1)
 }
 
-func TestTokenWinsOverOtherSignIns(t *testing.T) {
-	f := newFixture(t)
-	f.h.Config.Connector, f.h.Config.PolicyID = "vercel/vercel", "pol_1"
-	status, _, _ := f.postTo("/apps/check", f.token(nil))
-	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, "/v1/kms/issuers", f.calls[0].path)
-	require.Equal(t, "Bearer static", f.calls[0].auth)
-}
-
 func TestRegisterRefusesOtherCallers(t *testing.T) {
 	other, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
@@ -265,7 +256,7 @@ func TestRegisterFailures(t *testing.T) {
 
 func TestCheckWithConnector(t *testing.T) {
 	f := newFixture(t)
-	f.h.Config.VercelToken, f.h.Config.Connector, f.h.Config.ConnectorScope = "", "vercel/vercel", "writer"
+	f.h.Config.Connector = "vercel/vercel#writer"
 	status, out, _ := f.postTo("/apps/check", f.token(nil))
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, map[string]any{"ready": true}, out)

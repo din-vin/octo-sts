@@ -44,15 +44,15 @@ type Config struct {
 	TeamID       string `envconfig:"OCTOSTS_VERCEL_TEAM_ID"`
 	ProjectID    string `envconfig:"OCTOSTS_VERCEL_PROJECT_ID"`
 	DeploymentID string `envconfig:"VERCEL_DEPLOYMENT_ID"`
-	// One of these signs in to Vercel, in this order. VercelToken may import KMS keys
-	// and change this project. Connector names a Vercel Connect connector that
-	// holds such a token, under the label ConnectorScope if it has one. PolicyID
-	// is an OIDC policy for the deployment's own identity.
+	// One of these signs in to Vercel: Connector if set, then VercelToken, then
+	// PolicyID. Connector names a Vercel Connect connector that holds an access
+	// token, as <uid> or <uid>#<scope label>. The token may import KMS keys and
+	// change this project. PolicyID is an OIDC policy for the deployment's own
+	// identity.
 	VercelToken string `envconfig:"OCTOSTS_VERCEL_TOKEN"`
 	PolicyID    string `envconfig:"OCTOSTS_VERCEL_OIDC_POLICY"`
 
-	Connector      string `envconfig:"OCTOSTS_VERCEL_CONNECTOR"`
-	ConnectorScope string `envconfig:"OCTOSTS_VERCEL_CONNECTOR_SCOPE"`
+	Connector string `envconfig:"OCTOSTS_VERCEL_CONNECTOR"`
 }
 
 // Load reads the configuration. It returns nil when registration is off.
@@ -204,7 +204,7 @@ func (h *Handler) prepare(ctx context.Context) (string, error) {
 		message := "octo-sts may not use Vercel KMS"
 		var refused *statusError
 		if errors.As(err, &refused) && refused.invalidToken {
-			message = "Vercel says the access token saved in octo-sts is not valid"
+			message = "Vercel says the access token that octo-sts uses is not valid"
 		}
 		return "", &failure{http.StatusBadGateway, message, err}
 	}
@@ -357,7 +357,7 @@ func (h *Handler) removeKeyVariable(ctx context.Context, token string) error {
 const vercelCLIClientID = "cl_HYyOPBNtFMfHhaUn9L4QPfTZz6TP47bp"
 
 func (h *Handler) vercelToken(ctx context.Context) (string, error) {
-	if h.Config.VercelToken != "" {
+	if h.Config.Connector == "" && h.Config.VercelToken != "" {
 		return h.Config.VercelToken, nil
 	}
 	identity, err := h.Identity()
@@ -390,16 +390,18 @@ func (h *Handler) vercelToken(ctx context.Context) (string, error) {
 }
 
 // connectorToken asks Vercel Connect for the token a connector holds. The
-// connector must be attached to this project.
+// connector must be attached to this project. This is the request that
+// @vercel/connect's getToken makes; there is no Go SDK.
 func (h *Handler) connectorToken(ctx context.Context, identity string) (string, error) {
 	params := map[string]any{"subject": map[string]string{"type": "app"}}
-	if h.Config.ConnectorScope != "" {
-		params["scopes"] = []string{h.Config.ConnectorScope}
+	connector, scope, _ := strings.Cut(h.Config.Connector, "#")
+	if scope != "" {
+		params["scopes"] = []string{scope}
 	}
 	var out struct {
 		Token string `json:"token"`
 	}
-	if err := h.vercel(ctx, identity, http.MethodPost, "/v1/connect/token/"+url.PathEscape(h.Config.Connector), params, &out); err != nil {
+	if err := h.vercel(ctx, identity, http.MethodPost, "/v1/connect/token/"+url.PathEscape(connector), params, &out); err != nil {
 		return "", err
 	}
 	if out.Token == "" {
