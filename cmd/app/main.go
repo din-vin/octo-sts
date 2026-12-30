@@ -158,11 +158,13 @@ func main() {
 			GitHubAPI: "https://api.github.com",
 			VercelAPI: "https://api.vercel.com",
 		}
-		if err := d.MUX.HandlePath(http.MethodPost, "/apps", func(w http.ResponseWriter, r *http.Request, _ map[string]string) {
-			vercelkms.ObserveRequest(r)
-			h.ServeHTTP(w, r)
-		}); err != nil {
-			log.Panicf("failed to register app registration handler: %v", err)
+		for _, path := range []string{"/apps", "/apps/check"} {
+			if err := d.MUX.HandlePath(http.MethodPost, path, func(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+				vercelkms.ObserveRequest(r)
+				h.ServeHTTP(w, r)
+			}); err != nil {
+				log.Panicf("failed to register app registration handler: %v", err)
+			}
 		}
 	}
 

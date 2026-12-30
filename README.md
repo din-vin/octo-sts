@@ -30,7 +30,11 @@ Authorization: Bearer <the project's Vercel OIDC token, audience https://<STS_DO
 {"code": "<code from the manifest callback>"}
 ```
 
-The answer is `{"id": …, "slug": …}`. The service then redeploys itself, and the
+`POST /apps/check`, with the same token and no body, answers `{"ready": true}` when
+registering would work. Call it before sending anyone to GitHub, because an app
+whose registration fails has to be deleted.
+
+`POST /apps` answers `{"id": …, "slug": …}`. The service then redeploys itself, and the
 app works once that finishes. Where the key goes depends on how this service
 signs in to Vercel:
 
@@ -38,7 +42,10 @@ signs in to Vercel:
   grant KMS, so the key becomes the sensitive variable
   `APP_SECRET_CERTIFICATE_ENV_VAR`. It holds one app, and a new one replaces it.
   The policy needs `vercel env` for production and `vercel redeploy`.
-- **Access token** (`OCTOSTS_VERCEL_TOKEN`): the key goes to Vercel KMS, next to
+- **Access token**, in `OCTOSTS_VERCEL_TOKEN` or in an API key
+  [connector](https://vercel.com/docs/connect/concepts/api-key) attached to this
+  project (`OCTOSTS_VERCEL_CONNECTOR`, and `OCTOSTS_VERCEL_CONNECTOR_SCOPE` if
+  the key has a scope label): the key goes to Vercel KMS, next to
   the apps already in `KMS_KEYS`, and replaces a key variable. Register one app
   at a time, and wait for the redeploy.
 
@@ -50,7 +57,7 @@ Registration is off unless `OCTOSTS_REGISTRARS` is set:
 | `OCTOSTS_REGISTRAR_ISSUER` | `https://oidc.vercel.com/<team slug>` |
 | `OCTOSTS_APP_OWNERS` | GitHub accounts whose apps are accepted |
 | `OCTOSTS_VERCEL_TEAM_ID`, `OCTOSTS_VERCEL_PROJECT_ID` | This project |
-| `OCTOSTS_VERCEL_OIDC_POLICY` or `OCTOSTS_VERCEL_TOKEN` | How this service signs in to Vercel: an [OIDC policy](https://vercel.com/docs/oidc/policies) for its own identity, or an access token |
+| `OCTOSTS_VERCEL_CONNECTOR`, `OCTOSTS_VERCEL_TOKEN` or `OCTOSTS_VERCEL_OIDC_POLICY` | How this service signs in to Vercel. Set one |
 
 With several apps, set `OCTOSTS_REQUIRE_APP_PIN=true` and name the app in each
 trust policy (`app: "<app id>"`). Otherwise any installed app may be used.

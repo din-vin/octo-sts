@@ -39,19 +39,23 @@ type fixture struct {
 	h     *Handler
 	calls []call
 	// fail makes the first request whose path starts with it return 500.
-	fail  string
-	owner string
+	fail string
+	// failBody does the same for the first request whose body contains it.
+	failBody string
+	owner    string
+	// probe is the answer to importing something that isn't a key.
+	probe int
 }
 
 func newFixture(t *testing.T) *fixture {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	provider.AddTestKeySetVerifier(t, issuer, &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{key.Public()}})
-	f := &fixture{t: t, key: key, owner: "Din-Vin"}
+	f := &fixture{t: t, key: key, owner: "Din-Vin", probe: http.StatusBadRequest}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.calls = append(f.calls, call{r.Method, r.URL.Path, string(body), r.Header.Get("Authorization")})
-		if f.fail != "" && strings.HasPrefix(r.URL.Path, f.fail) {
+		if (f.fail != "" && strings.HasPrefix(r.URL.Path, f.fail)) || (f.failBody != "" && strings.Contains(string(body), f.failBody)) {
 			w.WriteHeader(http.StatusInternalServerError)
 			// Echo the request, to prove that a response body is never logged.
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": "boom", "message": string(body)}})
@@ -62,6 +66,10 @@ func newFixture(t *testing.T) *fixture {
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "my-app", "pem": secretPEM, "owner": map[string]string{"login": f.owner}})
 		case r.URL.Path == "/login/oauth/token":
 			_, _ = w.Write([]byte(`{"access_token":"short-lived"}`))
+		case strings.HasPrefix(r.URL.Path, "/v1/connect/token/"):
+			_, _ = w.Write([]byte(`{"token":"from-connector"}`))
+		case r.URL.Path == "/v1/kms/issuers" && strings.Contains(string(body), "not a key"):
+			w.WriteHeader(f.probe)
 		case r.URL.Path == "/v1/kms/issuers":
 			_, _ = w.Write([]byte(`{"id":"iss_new"}`))
 		case r.Method == http.MethodGet:
@@ -93,8 +101,12 @@ func (f *fixture) token(claims jwt.MapClaims) string {
 }
 
 func (f *fixture) post(token string) (int, map[string]any, string) {
+	return f.postTo("/apps", token)
+}
+
+func (f *fixture) postTo(path, token string) (int, map[string]any, string) {
 	var logs bytes.Buffer
-	r := httptest.NewRequest(http.MethodPost, "/apps", strings.NewReader(`{"code":"the-code"}`))
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"code":"the-code"}`))
 	r = r.WithContext(clog.WithLogger(r.Context(), clog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))))
 	r.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()
@@ -127,17 +139,17 @@ func TestRegisterReplacesKeyVariableThenAppends(t *testing.T) {
 	require.Equal(t, map[string]any{"id": float64(42), "slug": "my-app"}, out)
 	require.Equal(t, map[string]string{"GITHUB_APP_IDS": "42", "KMS_PROVIDER": "vercel", "KMS_KEYS": "iss_new"}, f.saved())
 
-	require.Equal(t, "/app-manifests/the-code/conversions", f.calls[0].path)
-	require.Empty(t, f.calls[0].auth)
+	require.Equal(t, "/app-manifests/the-code/conversions", f.calls[2].path)
+	require.Empty(t, f.calls[2].auth)
 	var sent struct{ ImportKey, Algorithm string }
-	require.NoError(t, json.Unmarshal([]byte(f.calls[1].body), &sent))
+	require.NoError(t, json.Unmarshal([]byte(f.calls[3].body), &sent))
 	require.Equal(t, secretPEM, sent.ImportKey)
 	require.Equal(t, "RS256", sent.Algorithm)
 	for i, c := range f.calls {
-		if i != 1 {
+		if i != 3 {
 			require.NotContains(t, c.body, "fake-key", c.path)
 		}
-		if i > 0 {
+		if i != 2 {
 			require.Equal(t, "Bearer static", c.auth)
 		}
 	}
@@ -212,27 +224,56 @@ func TestRegisterFailures(t *testing.T) {
 		require.Equal(t, http.StatusBadGateway, status)
 		require.Len(t, f.calls, 1)
 	})
+	t.Run("a read-only token keeps the code unspent", func(t *testing.T) {
+		f := newFixture(t)
+		f.probe = http.StatusForbidden
+		status, out, _ := f.post(f.token(nil))
+		require.Equal(t, http.StatusBadGateway, status)
+		require.Contains(t, out["error"], "may not store keys")
+		require.Len(t, f.calls, 1)
+	})
 	t.Run("foreign app owner", func(t *testing.T) {
 		f := newFixture(t)
 		f.owner = "someone"
 		status, out, _ := f.post(f.token(nil))
 		require.Equal(t, http.StatusForbidden, status)
 		require.Equal(t, "my-app", out["slug"])
-		require.Len(t, f.calls, 1)
+		require.Len(t, f.calls, 3)
 	})
 	t.Run("failed import changes nothing", func(t *testing.T) {
 		f := newFixture(t)
-		f.fail = "/v1/kms"
+		f.failBody = "fake-key"
 		status, out, logs := f.post(f.token(nil))
 		require.Equal(t, http.StatusBadGateway, status)
 		require.Equal(t, "my-app", out["slug"])
 		require.Contains(t, logs, "500 boom")
-		require.Empty(t, f.saved())
+		require.NotContains(t, f.saved(), "KMS_KEYS")
+		require.NotContains(t, f.saved(), "GITHUB_APP_IDS")
 	})
 }
 
+func TestCheckWithConnector(t *testing.T) {
+	f := newFixture(t)
+	f.h.Config.VercelToken, f.h.Config.Connector, f.h.Config.ConnectorScope = "", "vercel/vercel", "writer"
+	status, out, _ := f.postTo("/apps/check", f.token(nil))
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, map[string]any{"ready": true}, out)
+	require.Len(t, f.calls, 3)
+	require.Equal(t, call{http.MethodPost, "/v1/connect/token/vercel/vercel", `{"scopes":["writer"],"subject":{"type":"app"}}`, "Bearer own-identity"}, f.calls[0])
+	require.Equal(t, "Bearer from-connector", f.calls[1].auth)
+	require.Equal(t, map[string]string{"KMS_PROVIDER": "vercel"}, f.saved())
+
+	status, _, _ = f.postTo("/apps/check", "")
+	require.Equal(t, http.StatusUnauthorized, status)
+
+	f.probe = http.StatusForbidden
+	status, _, logs := f.postTo("/apps/check", f.token(nil))
+	require.Equal(t, http.StatusBadGateway, status)
+	require.Contains(t, logs, "answered 403")
+}
+
 func TestLoad(t *testing.T) {
-	for _, k := range []string{"OCTOSTS_REGISTRARS", "OCTOSTS_REGISTRAR_ISSUER", "OCTOSTS_APP_OWNERS", "OCTOSTS_VERCEL_TEAM_ID", "OCTOSTS_VERCEL_PROJECT_ID", "OCTOSTS_VERCEL_TOKEN", "OCTOSTS_VERCEL_OIDC_POLICY"} {
+	for _, k := range []string{"OCTOSTS_REGISTRARS", "OCTOSTS_REGISTRAR_ISSUER", "OCTOSTS_APP_OWNERS", "OCTOSTS_VERCEL_TEAM_ID", "OCTOSTS_VERCEL_PROJECT_ID", "OCTOSTS_VERCEL_TOKEN", "OCTOSTS_VERCEL_OIDC_POLICY", "OCTOSTS_VERCEL_CONNECTOR"} {
 		t.Setenv(k, "")
 	}
 	c, err := Load()

@@ -6,7 +6,8 @@
 // flow, not the private key: the key goes from GitHub to Vercel through this
 // process only.
 //
-// With an access token, keys go to Vercel KMS. A Vercel OIDC policy can't
+// With an access token, stored here or in a Vercel Connect connector, keys go
+// to Vercel KMS. A Vercel OIDC policy can't
 // grant KMS, so with a policy the key is saved as a sensitive variable, which
 // holds one app.
 package register
@@ -43,11 +44,15 @@ type Config struct {
 	TeamID       string `envconfig:"OCTOSTS_VERCEL_TEAM_ID"`
 	ProjectID    string `envconfig:"OCTOSTS_VERCEL_PROJECT_ID"`
 	DeploymentID string `envconfig:"VERCEL_DEPLOYMENT_ID"`
-	// VercelToken may import KMS keys and change this project. Without it, the
-	// deployment trades its own identity for a short-lived token through the
-	// OIDC policy PolicyID.
+	// Exactly one of these signs in to Vercel. VercelToken may import KMS keys
+	// and change this project. Connector names a Vercel Connect connector that
+	// holds such a token, under the label ConnectorScope if it has one. PolicyID
+	// is an OIDC policy for the deployment's own identity.
 	VercelToken string `envconfig:"OCTOSTS_VERCEL_TOKEN"`
 	PolicyID    string `envconfig:"OCTOSTS_VERCEL_OIDC_POLICY"`
+
+	Connector      string `envconfig:"OCTOSTS_VERCEL_CONNECTOR"`
+	ConnectorScope string `envconfig:"OCTOSTS_VERCEL_CONNECTOR_SCOPE"`
 }
 
 // Load reads the configuration. It returns nil when registration is off.
@@ -62,13 +67,20 @@ func Load() (*Config, error) {
 	if c.Issuer == "" || len(c.AppOwners) == 0 || c.TeamID == "" || c.ProjectID == "" {
 		return nil, errors.New("OCTOSTS_REGISTRARS needs OCTOSTS_REGISTRAR_ISSUER, OCTOSTS_APP_OWNERS, OCTOSTS_VERCEL_TEAM_ID and OCTOSTS_VERCEL_PROJECT_ID")
 	}
-	if (c.VercelToken == "") == (c.PolicyID == "") {
-		return nil, errors.New("OCTOSTS_REGISTRARS needs exactly one of OCTOSTS_VERCEL_TOKEN and OCTOSTS_VERCEL_OIDC_POLICY")
+	set := 0
+	for _, v := range []string{c.VercelToken, c.Connector, c.PolicyID} {
+		if v != "" {
+			set++
+		}
+	}
+	if set != 1 {
+		return nil, errors.New("OCTOSTS_REGISTRARS needs exactly one of OCTOSTS_VERCEL_TOKEN, OCTOSTS_VERCEL_CONNECTOR and OCTOSTS_VERCEL_OIDC_POLICY")
 	}
 	return &c, nil
 }
 
-// Handler serves POST /apps.
+// Handler serves POST /apps, and POST /apps/check, which tells a caller whether
+// registration would work before it creates an app.
 type Handler struct {
 	Config *Config
 	// Audience is what a caller's token must be issued for: this deployment.
@@ -115,6 +127,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusUnauthorized, map[string]any{"error": "this caller may not register apps"})
 		return
 	}
+	if strings.HasSuffix(r.URL.Path, "/check") {
+		if _, err := h.prepare(context.WithoutCancel(ctx)); err != nil {
+			h.fail(ctx, w, subject, err, map[string]any{})
+			return
+		}
+		reply(w, http.StatusOK, map[string]any{"ready": true})
+		return
+	}
 	var body struct {
 		Code string `json:"code"`
 	}
@@ -132,15 +152,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out["id"], out["slug"] = a.ID, a.Slug
 	}
 	if err != nil {
-		f := &failure{status: http.StatusBadGateway, message: "registration failed", cause: err}
-		errors.As(err, &f)
-		clog.ErrorContextf(ctx, "app registration for %s failed: %s: %v", subject, f.message, f.cause)
-		out["error"] = f.message
-		reply(w, f.status, out)
+		h.fail(ctx, w, subject, err, out)
 		return
 	}
 	clog.InfoContextf(ctx, "app %d registered by %s", a.ID, subject)
 	reply(w, http.StatusCreated, out)
+}
+
+func (h *Handler) fail(ctx context.Context, w http.ResponseWriter, subject string, err error, out map[string]any) {
+	f := &failure{status: http.StatusBadGateway, message: "registration failed", cause: err}
+	errors.As(err, &f)
+	clog.ErrorContextf(ctx, "app registration for %s failed: %s: %v", subject, f.message, f.cause)
+	out["error"] = f.message
+	reply(w, f.status, out)
 }
 
 func (h *Handler) authenticate(r *http.Request) (string, error) {
@@ -162,19 +186,46 @@ func (h *Handler) authenticate(r *http.Request) (string, error) {
 	return tok.Subject, nil
 }
 
-func (h *Handler) register(ctx context.Context, code string) (*app, error) {
-	// The code works once and the key can't be fetched again, so check what
-	// can fail before using it.
+// prepare signs in to Vercel and proves that it may store a key and change this
+// project. GitHub's code works once and the key can't be fetched again, so
+// anything that can fail has to fail here.
+func (h *Handler) prepare(ctx context.Context) (string, error) {
 	if h.Config.DeploymentID == "" {
-		return nil, &failure{http.StatusInternalServerError, "octo-sts can't redeploy itself: VERCEL_DEPLOYMENT_ID is not set", nil}
+		return "", &failure{http.StatusInternalServerError, "octo-sts can't redeploy itself: VERCEL_DEPLOYMENT_ID is not set", nil}
 	}
 	token, err := h.vercelToken(ctx)
 	if err != nil {
-		return nil, &failure{http.StatusBadGateway, "octo-sts could not sign in to Vercel, so the app was not registered", err}
+		return "", &failure{http.StatusBadGateway, "octo-sts could not sign in to Vercel", err}
 	}
-	useKMS := h.Config.VercelToken != ""
-	if !useKMS && len(h.KMSKeys) > 0 {
-		return nil, &failure{http.StatusConflict, "octo-sts already uses Vercel KMS, which needs a Vercel access token to register apps", nil}
+	if !h.useKMS() {
+		if len(h.KMSKeys) > 0 {
+			return "", &failure{http.StatusConflict, "octo-sts already uses Vercel KMS, which an OIDC policy can't add keys to", nil}
+		}
+		return token, nil
+	}
+
+	// An import of something that isn't a key can't succeed, but it is refused
+	// as forbidden when the token may not import at all.
+	err = h.vercel(ctx, token, http.MethodPost, "/v1/kms/issuers", map[string]any{
+		"name": "octo-sts-check", "algorithm": "RS256", "importKey": "not a key",
+	}, nil)
+	var refused *statusError
+	if !errors.As(err, &refused) || (refused.status != http.StatusBadRequest && refused.status != http.StatusUnprocessableEntity) {
+		return "", &failure{http.StatusBadGateway, "octo-sts may not store keys in Vercel KMS", err}
+	}
+	// Registering sets this to the same value.
+	if err := h.saveVariable(ctx, token, variable{"KMS_PROVIDER", "vercel", "encrypted"}); err != nil {
+		return "", &failure{http.StatusBadGateway, "octo-sts may not change its own Vercel settings", err}
+	}
+	return token, nil
+}
+
+func (h *Handler) useKMS() bool { return h.Config.PolicyID == "" }
+
+func (h *Handler) register(ctx context.Context, code string) (*app, error) {
+	token, err := h.prepare(ctx)
+	if err != nil {
+		return nil, err
 	}
 
 	var a app
@@ -192,7 +243,7 @@ func (h *Handler) register(ctx context.Context, code string) (*app, error) {
 		return &a, &failure{http.StatusConflict, "this app is already registered", nil}
 	}
 
-	if !useKMS {
+	if !h.useKMS() {
 		if err := h.configure(ctx, token, []variable{
 			{"GITHUB_APP_IDS", strconv.FormatInt(a.ID, 10), "sensitive"},
 			{keyVariable, a.PEM, "sensitive"},
@@ -257,18 +308,15 @@ type variable struct{ key, value, kind string }
 
 // configure saves the variables and starts a deployment that reads them.
 func (h *Handler) configure(ctx context.Context, token string, vars []variable) error {
-	env := "/v10/projects/" + url.PathEscape(h.Config.ProjectID) + "/env"
 	keepKey := false
 	for _, v := range vars {
 		keepKey = keepKey || v.key == keyVariable
-		if err := h.vercel(ctx, token, http.MethodPost, env+"?upsert=true", map[string]any{
-			"key": v.key, "value": v.value, "type": v.kind, "target": []string{"production", "preview"},
-		}, nil); err != nil {
+		if err := h.saveVariable(ctx, token, v); err != nil {
 			return fmt.Errorf("saving %s: %w", v.key, err)
 		}
 	}
 	if !keepKey {
-		if err := h.removeKeyVariable(ctx, token, env); err != nil {
+		if err := h.removeKeyVariable(ctx, token); err != nil {
 			return err
 		}
 	}
@@ -277,9 +325,20 @@ func (h *Handler) configure(ctx context.Context, token string, vars []variable) 
 	}, nil)
 }
 
+func (h *Handler) envPath() string {
+	return "/v10/projects/" + url.PathEscape(h.Config.ProjectID) + "/env"
+}
+
+func (h *Handler) saveVariable(ctx context.Context, token string, v variable) error {
+	return h.vercel(ctx, token, http.MethodPost, h.envPath()+"?upsert=true", map[string]any{
+		"key": v.key, "value": v.value, "type": v.kind, "target": []string{"production", "preview"},
+	}, nil)
+}
+
 // removeKeyVariable is needed with KMS, because octo-sts refuses to start with
 // two key sources.
-func (h *Handler) removeKeyVariable(ctx context.Context, token, env string) error {
+func (h *Handler) removeKeyVariable(ctx context.Context, token string) error {
+	env := h.envPath()
 	var list struct {
 		Envs []struct {
 			ID  string `json:"id"`
@@ -310,6 +369,9 @@ func (h *Handler) vercelToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if h.Config.Connector != "" {
+		return h.connectorToken(ctx, identity)
+	}
 	form := url.Values{
 		"grant_type":           {"urn:ietf:params:oauth:grant-type:token-exchange"},
 		"client_id":            {vercelCLIClientID},
@@ -330,6 +392,25 @@ func (h *Handler) vercelToken(ctx context.Context) (string, error) {
 		return "", errors.New("no access token in the response")
 	}
 	return out.AccessToken, nil
+}
+
+// connectorToken asks Vercel Connect for the token a connector holds. The
+// connector must be attached to this project.
+func (h *Handler) connectorToken(ctx context.Context, identity string) (string, error) {
+	params := map[string]any{"subject": map[string]string{"type": "app"}}
+	if h.Config.ConnectorScope != "" {
+		params["scopes"] = []string{h.Config.ConnectorScope}
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := h.vercel(ctx, identity, http.MethodPost, "/v1/connect/token/"+url.PathEscape(h.Config.Connector), params, &out); err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		return "", errors.New("no token in the connector's response")
+	}
+	return out.Token, nil
 }
 
 func (h *Handler) vercel(ctx context.Context, token, method, path string, body, out any) error {
@@ -378,7 +459,7 @@ func (h *Handler) do(ctx context.Context, method, target string, header http.Hea
 			} `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &e)
-		return fmt.Errorf("%s answered %d %s", req.URL.Host, resp.StatusCode, e.Error.Code)
+		return &statusError{req.URL.Host, resp.StatusCode, e.Error.Code}
 	}
 	if out == nil || len(raw) == 0 {
 		return nil
@@ -387,6 +468,16 @@ func (h *Handler) do(ctx context.Context, method, target string, header http.Hea
 		return errors.New("unreadable response from " + req.URL.Host)
 	}
 	return nil
+}
+
+type statusError struct {
+	host   string
+	status int
+	code   string
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("%s answered %d %s", e.host, e.status, e.code)
 }
 
 func reply(w http.ResponseWriter, status int, body any) {
