@@ -43,15 +43,16 @@ type fixture struct {
 	// failBody does the same for the first request whose body contains it.
 	failBody string
 	owner    string
-	// probe is the answer to importing something that isn't a key.
-	probe int
+	// list and listBody are the answer to listing KMS issuers.
+	list     int
+	listBody string
 }
 
 func newFixture(t *testing.T) *fixture {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 	provider.AddTestKeySetVerifier(t, issuer, &oidc.StaticKeySet{PublicKeys: []crypto.PublicKey{key.Public()}})
-	f := &fixture{t: t, key: key, owner: "Din-Vin", probe: http.StatusBadRequest}
+	f := &fixture{t: t, key: key, owner: "Din-Vin", list: http.StatusOK}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		f.calls = append(f.calls, call{r.Method, r.URL.Path, string(body), r.Header.Get("Authorization")})
@@ -68,8 +69,9 @@ func newFixture(t *testing.T) *fixture {
 			_, _ = w.Write([]byte(`{"access_token":"short-lived"}`))
 		case strings.HasPrefix(r.URL.Path, "/v1/connect/token/"):
 			_, _ = w.Write([]byte(`{"token":"from-connector"}`))
-		case r.URL.Path == "/v1/kms/issuers" && strings.Contains(string(body), "not a key"):
-			w.WriteHeader(f.probe)
+		case r.URL.Path == "/v1/kms/issuers" && r.Method == http.MethodGet:
+			w.WriteHeader(f.list)
+			_, _ = w.Write([]byte(f.listBody))
 		case r.URL.Path == "/v1/kms/issuers":
 			_, _ = w.Write([]byte(`{"id":"iss_new"}`))
 		case r.Method == http.MethodGet:
@@ -233,12 +235,12 @@ func TestRegisterFailures(t *testing.T) {
 		require.Equal(t, http.StatusBadGateway, status)
 		require.Len(t, f.calls, 1)
 	})
-	t.Run("a read-only token keeps the code unspent", func(t *testing.T) {
+	t.Run("a token without KMS access keeps the code unspent", func(t *testing.T) {
 		f := newFixture(t)
-		f.probe = http.StatusForbidden
+		f.list = http.StatusForbidden
 		status, out, _ := f.post(f.token(nil))
 		require.Equal(t, http.StatusBadGateway, status)
-		require.Contains(t, out["error"], "may not store keys")
+		require.Contains(t, out["error"], "may not use Vercel KMS")
 		require.Len(t, f.calls, 1)
 	})
 	t.Run("foreign app owner", func(t *testing.T) {
@@ -275,10 +277,14 @@ func TestCheckWithConnector(t *testing.T) {
 	status, _, _ = f.postTo("/apps/check", "")
 	require.Equal(t, http.StatusUnauthorized, status)
 
-	f.probe = http.StatusForbidden
+	f.list = http.StatusForbidden
 	status, _, logs := f.postTo("/apps/check", f.token(nil))
 	require.Equal(t, http.StatusBadGateway, status)
 	require.Contains(t, logs, "answered 403")
+
+	f.listBody = `{"error":{"code":"forbidden","invalidToken":true}}`
+	_, out, _ = f.postTo("/apps/check", f.token(nil))
+	require.Contains(t, out["error"], "not valid")
 }
 
 func TestLoad(t *testing.T) {

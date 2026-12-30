@@ -61,6 +61,7 @@ func Load() (*Config, error) {
 	if err := envconfig.Process("", &c); err != nil {
 		return nil, err
 	}
+	c.VercelToken = strings.TrimSpace(c.VercelToken)
 	if len(c.Registrars) == 0 {
 		return nil, nil
 	}
@@ -180,9 +181,10 @@ func (h *Handler) authenticate(r *http.Request) (string, error) {
 	return tok.Subject, nil
 }
 
-// prepare signs in to Vercel and proves that it may store a key and change this
-// project. GitHub's code works once and the key can't be fetched again, so
-// anything that can fail has to fail here.
+// prepare signs in to Vercel and proves that it may reach KMS and change this
+// project. GitHub's code works once and the key can't be fetched again, so as
+// much as possible has to fail here. Whether it may also import a key only
+// shows on a real import.
 func (h *Handler) prepare(ctx context.Context) (string, error) {
 	if h.Config.DeploymentID == "" {
 		return "", &failure{http.StatusInternalServerError, "octo-sts can't redeploy itself: VERCEL_DEPLOYMENT_ID is not set", nil}
@@ -198,14 +200,13 @@ func (h *Handler) prepare(ctx context.Context) (string, error) {
 		return token, nil
 	}
 
-	// An import of something that isn't a key can't succeed, but it is refused
-	// as forbidden when the token may not import at all.
-	err = h.vercel(ctx, token, http.MethodPost, "/v1/kms/issuers", map[string]any{
-		"name": "octo-sts-check", "algorithm": "RS256", "importKey": "not a key",
-	}, nil)
-	var refused *statusError
-	if !errors.As(err, &refused) || (refused.status != http.StatusBadRequest && refused.status != http.StatusUnprocessableEntity) {
-		return "", &failure{http.StatusBadGateway, "octo-sts may not store keys in Vercel KMS", err}
+	if err := h.vercel(ctx, token, http.MethodGet, "/v1/kms/issuers", nil, nil); err != nil {
+		message := "octo-sts may not use Vercel KMS"
+		var refused *statusError
+		if errors.As(err, &refused) && refused.invalidToken {
+			message = "Vercel says the access token saved in octo-sts is not valid"
+		}
+		return "", &failure{http.StatusBadGateway, message, err}
 	}
 	// Registering sets this to the same value.
 	if err := h.saveVariable(ctx, token, variable{"KMS_PROVIDER", "vercel", "encrypted"}); err != nil {
@@ -449,11 +450,12 @@ func (h *Handler) do(ctx context.Context, method, target string, header http.Hea
 	if resp.StatusCode >= 300 {
 		var e struct {
 			Error struct {
-				Code string `json:"code"`
+				Code         string `json:"code"`
+				InvalidToken bool   `json:"invalidToken"`
 			} `json:"error"`
 		}
 		_ = json.Unmarshal(raw, &e)
-		return &statusError{req.URL.Host, resp.StatusCode, e.Error.Code}
+		return &statusError{req.URL.Host, resp.StatusCode, e.Error.Code, e.Error.InvalidToken}
 	}
 	if out == nil || len(raw) == 0 {
 		return nil
@@ -468,6 +470,8 @@ type statusError struct {
 	host   string
 	status int
 	code   string
+
+	invalidToken bool
 }
 
 func (e *statusError) Error() string {
